@@ -60,9 +60,20 @@ class SWEArkDockerEnvironment(SWEHarborDockerEnvironment):
         populate_seed(doc, destination)
         probe = root / "opt" / "swe-agent-probe"
         probe.mkdir(parents=True)
-        (probe / "_swe_hb_agent_selftest_plugin.py").write_text(
-            _AGENT_SELFTEST_PLUGIN_PY
-        )
+        plugin = probe / "_swe_hb_agent_selftest_plugin.py"
+        plugin.write_text(_AGENT_SELFTEST_PLUGIN_PY)
+
+        # Docker copies host modes and owns these files as root. Give the agent
+        # read access to public resources even when the host uses umask 077.
+        # Keep the private staging root and writable workspaces untouched.
+        plugin.chmod(0o444)
+        probe.chmod(0o755)
+        probe.parent.chmod(0o755)
+        companions = root / "companions"
+        if companions.is_dir():
+            companions.chmod(0o755)
+        for directory, _, _ in (root / "inputs").walk():
+            directory.chmod(0o755)
         return roots
 
     @override
