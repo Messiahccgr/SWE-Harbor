@@ -1593,10 +1593,14 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                 ) == c_modes.get(rel):
                     continue
                 if is_test_file(rel) and not (_ra == "primary" and rel in testing_api):
-                    if "tests" not in allowed_roles:
+                    if "tests" not in allowed_roles and "product" not in allowed_roles:
                         return _terminal(
                             "unresolved", f"unauthorized_test_file_modification:{rel}"
                         )
+                    # On product/decision tasks, agent edits to test files (e.g., adding
+                    # self-check unit tests) are discarded by `_decompose_product_only_tree`
+                    # below, restoring baseline test files before applying the official
+                    # hidden test overlay.
                 else:
                     if "product" not in allowed_roles:
                         return _terminal(

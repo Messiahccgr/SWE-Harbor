@@ -370,7 +370,7 @@ class SWEHarborDockerEnvironment(BaseEnvironment):
         *args: str,
         stdin: bytes | None = None,
         check: bool = True,
-        timeout: float = 120,
+        timeout: float | None = 120,
         limit: int = 16 * 1024 * 1024,
     ) -> tuple[int, bytes, bytes]:
         proc = await asyncio.create_subprocess_exec(
@@ -883,7 +883,9 @@ class SWEHarborDockerEnvironment(BaseEnvironment):
                 "-c",
                 command,
                 check=False,
-                timeout=timeout_sec or 600,
+                timeout=timeout_sec
+                if timeout_sec is not None
+                else (600 if self._verifier else None),
                 limit=2 * _ARCHIVE_LIMIT if is_admin else 16 * 1024 * 1024,
             )
         except BaseException:

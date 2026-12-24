@@ -1657,3 +1657,239 @@ def test_live_docker_real_codex_binary_with_mock_responses_server(
         assert traj.get("steps")
     finally:
         srv.shutdown()
+
+
+def test_docker_exec_honors_outer_timeout_when_timeout_sec_is_none(
+    tmp_path: Path,
+) -> None:
+    """Agent exec with timeout_sec=None must not silently clamp to 600s."""
+    from contextvars import ContextVar
+    from types import SimpleNamespace
+
+    from harbor.swe_harbor.docker import SWEHarborDockerEnvironment
+
+    recorded: list[float | None] = []
+
+    class _FakeEnv(SWEHarborDockerEnvironment):
+        def stage_public_seed(self, root: Path) -> dict[str, str] | None:
+            return None
+
+        async def _docker(
+            self,
+            *args: str,
+            stdin: bytes | None = None,
+            check: bool = True,
+            timeout: float | None = 120,
+            limit: int = 16 * 1024 * 1024,
+        ) -> tuple[int, bytes, bytes]:
+            recorded.append(timeout)
+            return 0, b"ok", b""
+
+    def _make_stub(is_verifier: bool) -> _FakeEnv:
+        env = object.__new__(_FakeEnv)
+        env._stopped = False
+        env._created = True
+        env._verifier = is_verifier
+        env._persistent_env = {}
+        env._name = "swe-harbor-test"
+        env._history = []
+        env._exec_env_overlays = ContextVar("test_exec_env_overlays", default=())
+        env.task_env_config = SimpleNamespace(env=None)
+        env.trial_paths = SimpleNamespace()
+        return env
+
+    async def _run() -> None:
+        agent_env = _make_stub(is_verifier=False)
+        await agent_env.exec("echo hi", timeout_sec=None)
+        await agent_env.exec("echo hi", timeout_sec=45)
+
+        verifier_env = _make_stub(is_verifier=True)
+        await verifier_env.exec("echo hi", timeout_sec=None)
+        await verifier_env.exec("echo hi", timeout_sec=90)
+
+    asyncio.run(_run())
+    assert recorded == [None, 45, 600, 90]
+
+
+def test_product_task_strips_agent_test_edits_instead_of_rejecting(
+    tmp_path: Path,
+) -> None:
+    """On product tasks, agent test edits are stripped/reverted before official overlay grading."""
+    import hashlib
+
+    from harbor.swe_ark.trinity_backend import TrinitySWEArkBackend
+    from harbor.swe_harbor.contracts import (
+        AttemptContext,
+        SubmissionRef,
+    )
+
+    base_files = {
+        "src/app.py": b"def add(x: int) -> int:\n    return x\n",
+        "tests/test_app.py": b"from src.app import add\n\ndef test_base():\n    assert add(0) == 0\n",
+    }
+    base_modes = {k: "100644" for k in base_files}
+    official_test = (
+        b"from src.app import add\n\n"
+        b"def test_base():\n    assert add(0) == 0\n\n"
+        b"def test_f2p():\n    assert add(1) == 2\n"
+    )
+    overlay_plan = {
+        "ops": [
+            {
+                "op_id": "op_1",
+                "order": 0,
+                "op": "file_put",
+                "path": "tests/test_app.py",
+                "payload_ref": "verifier/official_test.py",
+                "payload_sha256": hashlib.sha256(official_test).hexdigest(),
+                "mode": "100644",
+                "precondition": {
+                    "expected_old_sha256": hashlib.sha256(
+                        base_files["tests/test_app.py"]
+                    ).hexdigest(),
+                },
+            }
+        ],
+        "protected_anchors": [],
+    }
+    task_spec = {
+        "task_id": "tsk_opt1",
+        "task_version": "v1",
+        "task_kind": "product",
+        "f2p": ["tests/test_app.py::test_f2p"],
+        "p2p": ["tests/test_app.py::test_base"],
+        "n2p": [],
+        "required_checks": [
+            "tests/test_app.py::test_f2p",
+            "tests/test_app.py::test_base",
+        ],
+        "overlay_plan_path": "verifier/overlay.json",
+        "binding_overrides": {},
+    }
+    runtime_plan = {
+        "build_commands": [],
+        "test_commands": ["pytest -q"],
+        "parser_version": "pytest_junit_v1",
+    }
+    binding = {
+        "binding_id": "bnd_opt1",
+        "graph_id": "g_opt1",
+        "node_id": "n1",
+        "node_key": "pr:org/repo#1",
+        "trial_alias": "trial_opt1",
+        "task_id": "tsk_opt1",
+        "task_version": "v1",
+        "task_kind": "product",
+        "spec_ref": {"path": "verifier/spec.json"},
+        "plan_ref": {"path": "verifier/plan.json"},
+        "workspace_ref": {"path": "control/ws.json"},
+    }
+    gdoc = {
+        "graph_id": "g_opt1",
+        "scenario": "A1",
+        "nodes": {"n1": {"role": "task"}},
+        "edges": [],
+    }
+
+    class _MiniBundle:
+        def __init__(self) -> None:
+            self.release_sha256 = "f" * 64
+            self.manifest = {"release_id": "rel_opt1"}
+            self.bindings_by_id = {"bnd_opt1": binding}
+            self.bindings_by_graph = {"g_opt1": [binding]}
+            self.graphs = {"g_opt1": gdoc}
+
+        def read_verified_json(self, rel: str) -> dict[str, Any]:
+            if rel == "verifier/spec.json":
+                return task_spec
+            if rel == "verifier/plan.json":
+                return runtime_plan
+            if rel == "verifier/overlay.json":
+                return overlay_plan
+            if rel == "public/trial_opt1/submission_schema.json":
+                return {"allowed_change_roles": ["product"]}
+            raise KeyError(rel)
+
+        def read_verified_bytes(self, rel: str) -> bytes:
+            if rel == "verifier/official_test.py":
+                return official_test
+            raise KeyError(rel)
+
+        def load_initial_workspace_with_modes(
+            self, _binding: dict[str, Any]
+        ) -> tuple[dict[str, bytes], dict[str, str]]:
+            return dict(base_files), dict(base_modes)
+
+        def load_companion_trees_with_modes(
+            self, _binding: dict[str, Any]
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            return {}, {}
+
+    backend = TrinitySWEArkBackend(_MiniBundle())  # type: ignore[arg-type]
+    start_ref = StartRef(
+        repo_trees={"primary": dict(base_files)},
+        repo_modes={"primary": dict(base_modes)},
+        allowed_roles=("product",),
+    )
+    attempt = AttemptContext(
+        attempt_id="att_opt1",
+        trial_key="tk_opt1",
+        task_ref=TaskRef(
+            protocol_id="trinity/v1",
+            release_id="rel_opt1",
+            bundle_root_sha256="f" * 64,
+            task_id="tsk_opt1",
+            task_version="v1",
+            binding_id="bnd_opt1",
+        ),
+        start_ref=start_ref,
+        answer_fingerprint="a" * 64,
+        grader_fingerprint="b" * 64,
+        effective_grader_fingerprint="c" * 64,
+        run_generation=1,
+    )
+
+    # 1. Agent fixes product code AND adds self-check tests (editing existing + adding new test file)
+    submitted_files = {
+        "src/app.py": b"def add(x: int) -> int:\n    return x + 1\n",
+        "tests/test_app.py": b"def test_fake():\n    assert True\n",
+        "tests/test_agent_scratch.py": b"def test_scratch():\n    assert True\n",
+    }
+    submission = SubmissionRef(
+        submission_sha256="d" * 64,
+        frozen_manifest_sha256="e" * 64,
+        repo_trees={"primary": submitted_files},
+        repo_modes={"primary": {k: "100644" for k in submitted_files}},
+    )
+    plan = backend.plan(attempt, submission)
+    assert not plan.is_terminal, plan.terminal_reason
+    assert len(plan.groups) == 1
+    eval_files = plan.groups[0].assembled_repo_trees["primary"]
+    # Product fix kept; official overlay test applied; agent's scratch test stripped!
+    assert eval_files["src/app.py"] == submitted_files["src/app.py"]
+    assert eval_files["tests/test_app.py"] == official_test
+    assert "tests/test_agent_scratch.py" not in eval_files
+
+    # 2. On test_only tasks, editing product files is STILL strictly rejected
+    class _TestOnlyBundle(_MiniBundle):
+        def __init__(self) -> None:
+            super().__init__()
+            b_test_only = {**binding, "task_kind": "test_only"}
+            self.bindings_by_id = {"bnd_opt1": b_test_only}
+            self.bindings_by_graph = {"g_opt1": [b_test_only]}
+
+        def read_verified_json(self, rel: str) -> dict[str, Any]:
+            if rel == "public/trial_opt1/submission_schema.json":
+                return {"allowed_change_roles": ["tests"]}
+            if rel == "verifier/spec.json":
+                return {**task_spec, "task_kind": "test_only"}
+            return super().read_verified_json(rel)
+
+    test_only_backend = TrinitySWEArkBackend(_TestOnlyBundle())  # type: ignore[arg-type]
+    test_only_plan = test_only_backend.plan(attempt, submission)
+    assert test_only_plan.is_terminal
+    assert test_only_plan.terminal_outcome == "unresolved"
+    assert "unauthorized_product_file_modification" in (
+        test_only_plan.terminal_reason or ""
+    )
+
