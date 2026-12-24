@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -21,7 +22,10 @@ from harbor.swe_ark.orchestrator import (
     run_swe_ark_regrade_preflight,
 )
 from harbor.swe_ark.trinity_backend import TrinitySWEArkBackend
+from harbor.swe_harbor.agent_bundle import pack_agent_bundle
+from harbor.swe_harbor.docker import run_docker_network_preflight
 from harbor.swe_harbor.errors import SWEHarborError
+from harbor.swe_harbor.network import DEFAULT_EGRESS_SIDECAR_IMAGE
 from harbor.swe_harbor.registry import TrustedControlStore, TrustedProtocolRegistry
 
 swe_ark_app = typer.Typer(
@@ -323,6 +327,42 @@ def run_docker_cmd(
     ] = None,
     continuous: Annotated[bool, typer.Option("--continuous/--anchor")] = False,
     attempt: Annotated[int, typer.Option("--attempt", min=1)] = 1,
+    agent_network_mode: Annotated[
+        Literal["no-network", "allowlist"],
+        typer.Option(
+            "--agent-network-mode",
+            help="Agent container network mode ('no-network' default, or 'allowlist' for LLM API egress).",
+        ),
+    ] = "no-network",
+    allow_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-host",
+            help="Repeat to allowlist exact LLM API/gateway hostnames or IPs for the agent container.",
+        ),
+    ] = None,
+    preflight_url: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--preflight-url",
+            help="Repeat to specify HTTP(S) URLs probed before agent start to verify allowlist reachability.",
+        ),
+    ] = None,
+    agent_bundle: Annotated[
+        Path | None,
+        typer.Option(
+            "--agent-bundle",
+            exists=True,
+            help="Host path to an offline agent executable or bundle directory injected into /opt/swe-agent.",
+        ),
+    ] = None,
+    egress_sidecar_image: Annotated[
+        str,
+        typer.Option(
+            "--egress-sidecar-image",
+            help="Local Docker image for Harbor's egress-control sidecar (used in allowlist mode).",
+        ),
+    ] = DEFAULT_EGRESS_SIDECAR_IMAGE,
 ) -> None:
     """Run or resume an SWE-Ark graph with pinned images in separate offline containers."""
     try:
@@ -334,10 +374,25 @@ def run_docker_cmd(
             if agent_config is not None
             else AgentConfig(name="nop")
         )
+        # When an offline agent bundle is provided for an installed agent, default skip_install=True
+        # unless explicitly configured so agents like mini-swe-agent don't attempt online installs.
+        if (
+            agent_bundle is not None
+            and agent.name not in {"nop", "oracle"}
+            and "skip_install" not in (agent.kwargs or {})
+        ):
+            agent = agent.model_copy(
+                update={"kwargs": {**(agent.kwargs or {}), "skip_install": True}}
+            )
         engine = SWEArkGraphOrchestrator(
             release,
             state_dir=state_dir,
             environment_config=EnvironmentConfig(type="docker"),
+            agent_network_mode=agent_network_mode,
+            agent_allowed_hosts=tuple(allow_host or ()),
+            agent_preflight_urls=tuple(preflight_url or ()),
+            agent_bundle_path=agent_bundle,
+            egress_sidecar_image=egress_sidecar_image,
         )
         result = engine.evaluate(
             run_id=run_id,
@@ -378,3 +433,145 @@ def run_docker_cmd(
     )
     if not complete:
         raise typer.Exit(code=1)
+
+
+@swe_ark_app.command("check-network")
+def check_network_cmd(
+    image: Annotated[
+        str,
+        typer.Option(
+            "--image",
+            help="Pinned local Docker task image (repo@sha256:<64hex>) used for live preflight.",
+        ),
+    ],
+    network_mode: Annotated[
+        Literal["no-network", "allowlist"],
+        typer.Option(
+            "--network-mode",
+            help="Agent network mode to test ('allowlist' or 'no-network').",
+        ),
+    ] = "allowlist",
+    allow_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-host",
+            help="Repeat to specify exact allowlisted LLM API/gateway hosts.",
+        ),
+    ] = None,
+    preflight_url: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--preflight-url",
+            help="Repeat to specify HTTP(S) URLs probed from inside the agent container.",
+        ),
+    ] = None,
+    agent_bundle: Annotated[
+        Path | None,
+        typer.Option(
+            "--agent-bundle",
+            exists=True,
+            help="Optional host path to an offline agent binary or bundle directory to test.",
+        ),
+    ] = None,
+    egress_sidecar_image: Annotated[
+        str,
+        typer.Option(
+            "--egress-sidecar-image",
+            help="Local Docker image for Harbor's egress-control sidecar.",
+        ),
+    ] = DEFAULT_EGRESS_SIDECAR_IMAGE,
+) -> None:
+    """Run mandatory pre-evaluation network fence & offline agent bundle verification in Docker."""
+    try:
+        report = asyncio.run(
+            run_docker_network_preflight(
+                image_ref=image,
+                network_mode=network_mode,
+                allowed_hosts=tuple(allow_host or ()),
+                preflight_urls=tuple(preflight_url or ()),
+                agent_bundle_path=agent_bundle,
+                egress_sidecar_image=egress_sidecar_image,
+                raise_on_probe_failure=False,
+            )
+        )
+    except (SWEHarborError, OSError, ValueError, RuntimeError) as exc:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": getattr(exc, "code", "network_preflight_failed"),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(report, sort_keys=True, ensure_ascii=False))
+    if not report.get("ok"):
+        raise typer.Exit(code=1)
+
+
+@swe_ark_app.command("pack-agent")
+def pack_agent_cmd(
+    source: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            help="Host executable (e.g. /home/user/.local/bin/codex) or tool directory to package.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Destination directory for the portable offline agent bundle.",
+        ),
+    ],
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Optional logical agent name for bundle metadata."),
+    ] = None,
+    version: Annotated[
+        str | None,
+        typer.Option("--version", help="Optional version tag for bundle metadata."),
+    ] = None,
+    entry_bin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--entry-bin",
+            help="Optional explicit executable name(s) under bin/ to expose in /usr/local/bin.",
+        ),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="Replace an existing output directory."),
+    ] = False,
+) -> None:
+    """Package a host agent binary or directory into a fingerprinted offline SWE-Harbor bundle."""
+    try:
+        manifest = pack_agent_bundle(
+            source,
+            output_dir,
+            name=name,
+            version=version,
+            entry_bins=tuple(entry_bin or ()) or None,
+            overwrite=overwrite,
+        )
+    except (SWEHarborError, OSError, ValueError) as exc:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": getattr(exc, "code", "pack_agent_failed"),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps({"ok": True, **manifest}, sort_keys=True, ensure_ascii=False))

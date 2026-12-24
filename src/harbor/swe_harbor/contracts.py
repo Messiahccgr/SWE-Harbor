@@ -226,6 +226,7 @@ class AnswerFingerprintInputs(BaseModel):
     agent_image_ref: str
     network_mode: str
     allowed_hosts: tuple[str, ...] = ()
+    agent_bundle_sha256: str = ""
     agent_timeout_sec: float = 600.0
     agent_user: str = "agent"
     effective_task_digest: str = ""
@@ -249,7 +250,10 @@ class GraderFingerprintInputs(BaseModel):
 
 
 def compute_answer_fingerprint(inputs: AnswerFingerprintInputs) -> str:
-    return canonical_sha256(inputs.model_dump(mode="json"))
+    payload = inputs.model_dump(mode="json")
+    if not payload.get("agent_bundle_sha256"):
+        payload.pop("agent_bundle_sha256", None)
+    return canonical_sha256(payload)
 
 
 def compute_grader_fingerprint(inputs: GraderFingerprintInputs) -> str:
@@ -428,9 +432,33 @@ class StartRef(BaseModel):
     handoff_receipt_sha256: str = ""
     agent_timeout_sec: float = 600.0
     agent_user: str = "agent"
+    agent_network_mode: Literal["no-network", "allowlist"] = "no-network"
+    agent_allowed_hosts: tuple[str, ...] = ()
+    agent_bundle_sha256: str = ""
     effective_task_digest: str = ""
     effective_verifier_digest: str = ""
     extra_instructions_digest: str = ""
+
+    @model_validator(mode="after")
+    def _validate_agent_network_and_bundle(self) -> StartRef:
+        from harbor.swe_harbor.network import validate_agent_network_policy
+
+        policy = validate_agent_network_policy(
+            self.agent_network_mode,
+            self.agent_allowed_hosts,
+            (),
+            is_verifier=False,
+            require_preflight_urls=False,
+        )
+        object.__setattr__(self, "agent_network_mode", policy.network_mode)
+        object.__setattr__(self, "agent_allowed_hosts", policy.allowed_hosts)
+        if self.agent_bundle_sha256 and not _HEX64_RE.fullmatch(
+            self.agent_bundle_sha256
+        ):
+            raise ValueError(
+                f"StartRef.agent_bundle_sha256 must be empty or a 64-hex SHA-256 digest, got {self.agent_bundle_sha256!r}"
+            )
+        return self
 
 
 class PreparedTrialMaterial(BaseModel):

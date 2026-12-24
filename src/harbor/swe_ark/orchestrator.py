@@ -15,7 +15,7 @@ import os
 import random
 import subprocess
 import tempfile
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePath
@@ -88,6 +88,7 @@ from harbor.swe_harbor.accounting import (
     AttemptAccountingSummary,
     reconcile_attempt_ledger,
 )
+from harbor.swe_harbor.agent_bundle import resolve_agent_bundle
 from harbor.swe_harbor.contracts import (
     AttemptContext,
     ExecutionGroupSpec,
@@ -104,6 +105,11 @@ from harbor.swe_harbor.contracts import (
 )
 from harbor.swe_harbor.errors import RegradeGuardError, TrustedConfigError
 from harbor.swe_harbor.manifest import capture_host_directory_snapshot
+from harbor.swe_harbor.network import (
+    DEFAULT_EGRESS_SIDECAR_IMAGE,
+    AgentNetworkMode,
+    validate_agent_network_policy,
+)
 from harbor.swe_harbor.registry import (
     RegisteredAttemptRecord,
     TrustedControlStore,
@@ -217,6 +223,10 @@ def run_swe_ark_regrade_preflight(
             or float(target_eff["agent_timeout_sec"])
             != float(base_start_ref.agent_timeout_sec)
             or str(target_eff["agent_user"]) != str(base_start_ref.agent_user)
+            or str(target_eff.get("environment_network_mode") or "no-network")
+            != str(base_start_ref.agent_network_mode)
+            or tuple(target_eff.get("environment_allowed_hosts") or ())
+            != tuple(base_start_ref.agent_allowed_hosts)
         ):
             eff_digest_for_fp = str(target_eff["effective_task_digest"])
         eff_ver_for_fp = (
@@ -228,12 +238,24 @@ def run_swe_ark_regrade_preflight(
             )
             else ""
         )
+        target_net_mode = str(
+            target_eff.get("environment_network_mode") or base_start_ref.agent_network_mode
+        )
+        target_allowed_hosts = tuple(
+            str(x) for x in (target_eff.get("environment_allowed_hosts") or ())
+        )
         target_start_ref = base_start_ref.model_copy(
             update={
                 "effective_task_digest": eff_digest_for_fp,
                 "effective_verifier_digest": eff_ver_for_fp,
                 "agent_timeout_sec": float(target_eff["agent_timeout_sec"]),
                 "agent_user": str(target_eff["agent_user"]),
+                "agent_network_mode": (
+                    "allowlist" if target_net_mode == "allowlist" else "no-network"
+                ),
+                "agent_allowed_hosts": (
+                    target_allowed_hosts if target_net_mode == "allowlist" else ()
+                ),
             }
         )
         target_prepared = backend.prepare(target_task_ref, target_start_ref)
@@ -1172,6 +1194,11 @@ class SWEArkGraphOrchestrator:
         state_dir: Path | None = None,
         workspace_sealing: Literal["physical", "strict_auto"] = "strict_auto",
         environment_config: TrialEnvironmentConfig | None = None,
+        agent_network_mode: AgentNetworkMode = "no-network",
+        agent_allowed_hosts: Sequence[str] = (),
+        agent_preflight_urls: Sequence[str] = (),
+        agent_bundle_path: Path | str | None = None,
+        egress_sidecar_image: str = DEFAULT_EGRESS_SIDECAR_IMAGE,
     ) -> None:
         self._bundle = bundle
         self._test_executor = test_executor
@@ -1194,6 +1221,64 @@ class SWEArkGraphOrchestrator:
                 "Docker evaluation requires structured verifier evidence",
                 code="docker_fixture_executor",
             )
+        _reserved_env_kwargs = {
+            "agent_bundle_path",
+            "expected_agent_bundle_sha256",
+            "preflight_urls",
+            "egress_sidecar_image",
+            "skip_network_preflight",
+        }
+        smuggled = sorted(
+            _reserved_env_kwargs & set((self._env_config.kwargs or {}).keys())
+        )
+        if smuggled:
+            raise TrustedConfigError(
+                f"Reserved environment kwargs {smuggled!r} must be passed via SWEArkGraphOrchestrator parameters",
+                code="reserved_environment_kwargs",
+            )
+        self._agent_network_policy = validate_agent_network_policy(
+            agent_network_mode,
+            agent_allowed_hosts,
+            agent_preflight_urls,
+            is_verifier=False,
+            require_preflight_urls=True,
+            egress_sidecar_image=egress_sidecar_image,
+        )
+        if not self._docker and self._agent_network_policy.network_mode != "no-network":
+            raise TrustedConfigError(
+                "Allowlist agent networking is only supported with Docker evaluation",
+                code="fixture_network_forbidden",
+            )
+        if not self._docker and agent_bundle_path is not None:
+            raise TrustedConfigError(
+                "Offline agent bundle injection is only supported with Docker evaluation",
+                code="fixture_agent_bundle_forbidden",
+            )
+        self._agent_bundle_info = (
+            resolve_agent_bundle(agent_bundle_path)
+            if agent_bundle_path is not None
+            else None
+        )
+        self._base_env_config = self._env_config
+        if self._docker:
+            env_kwargs = dict(self._env_config.kwargs or {})
+            if self._agent_network_policy.uses_egress_sidecar:
+                env_kwargs["egress_sidecar_image"] = (
+                    self._agent_network_policy.egress_sidecar_image
+                )
+                if self._agent_network_policy.preflight_urls:
+                    env_kwargs["preflight_urls"] = list(
+                        self._agent_network_policy.preflight_urls
+                    )
+            if self._agent_bundle_info is not None:
+                env_kwargs["agent_bundle_path"] = self._agent_bundle_info.source_path
+                env_kwargs["expected_agent_bundle_sha256"] = (
+                    self._agent_bundle_info.bundle_sha256
+                )
+            if env_kwargs != dict(self._env_config.kwargs or {}):
+                self._env_config = self._env_config.model_copy(
+                    update={"kwargs": env_kwargs}
+                )
         self._state_dir = state_dir.resolve() if state_dir is not None else None
         if self._state_dir is not None:
             if self._state_dir == self._bundle.root or self._state_dir.is_relative_to(
@@ -1338,6 +1423,13 @@ class SWEArkGraphOrchestrator:
             handoff_receipt_sha256=handoff_receipt_sha256,
             agent_timeout_sec=float(agent_timeout_sec),
             agent_user=agent_user,
+            agent_network_mode=self._agent_network_policy.network_mode,
+            agent_allowed_hosts=self._agent_network_policy.allowed_hosts,
+            agent_bundle_sha256=(
+                self._agent_bundle_info.bundle_sha256
+                if self._agent_bundle_info is not None
+                else ""
+            ),
         )
         return task_ref, start_ref
 
@@ -1615,6 +1707,7 @@ class SWEArkGraphOrchestrator:
         regrade_rt.frozen_manifest = report.frozen_manifest
         regrade_rt.freeze_status = "ok"
 
+        regrade_env_config = self._base_env_config
         t_cfg = TrialConfig(
             task=TrialTaskConfig(path=task_dir),
             trial_name=regrade_trial_name,
@@ -1625,7 +1718,7 @@ class SWEArkGraphOrchestrator:
                 trial_id=UUID(report.source_trial_uuid),
                 path=source_trial_dir,
             ),
-            environment=self._env_config,
+            environment=regrade_env_config,
             verifier=TrialVerifierConfig(
                 import_path="harbor.swe_harbor.verifier:SWEHarborVerifier",
                 kwargs={
@@ -1998,6 +2091,7 @@ class SWEArkGraphOrchestrator:
 
                 verify_final_instruction(prelim_prepared.public_instruction)
                 git_admin_digest = tree_and_mode_digest(start_git_admin, {})
+                env_dump_for_ctx = self._base_env_config.model_dump(mode="json")
                 context_fp = canonical_sha256(
                     {
                         "trial_key": tkey.as_str(),
@@ -2005,9 +2099,7 @@ class SWEArkGraphOrchestrator:
                         "answer_fingerprint_base": prelim_prepared.answer_fingerprint,
                         "git_admin_digest": git_admin_digest,
                         "sealing_mode": self._workspace_sealing,
-                        "environment_sha256": canonical_sha256(
-                            self._env_config.model_dump(mode="json")
-                        ),
+                        "environment_sha256": canonical_sha256(env_dump_for_ctx),
                         "agent_config_sha256": canonical_sha256(
                             agent.model_dump(mode="json")
                         )

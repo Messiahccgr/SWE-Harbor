@@ -1276,6 +1276,15 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
             "handoff_receipt": start_ref.handoff_receipt_sha256,
         }
 
+        from harbor.swe_harbor.network import validate_agent_network_policy
+
+        validated_net = validate_agent_network_policy(
+            start_ref.agent_network_mode,
+            start_ref.agent_allowed_hosts,
+            (),
+            is_verifier=False,
+            require_preflight_urls=False,
+        )
         ans_fp = compute_answer_fingerprint(
             AnswerFingerprintInputs(
                 task_id=task_ref.task_id,
@@ -1305,7 +1314,9 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                 allowed_roles=tuple(sorted(start_ref.allowed_roles)),
                 exclusion_rules=start_ref.excluded_untracked_dirs,
                 agent_image_ref=agent_img,
-                network_mode="no-network",
+                network_mode=validated_net.network_mode,
+                allowed_hosts=validated_net.allowed_hosts,
+                agent_bundle_sha256=start_ref.agent_bundle_sha256,
                 agent_timeout_sec=float(start_ref.agent_timeout_sec),
                 agent_user=start_ref.agent_user,
                 effective_task_digest=start_ref.effective_task_digest,

@@ -218,6 +218,15 @@ def compute_effective_task_dir_digest(
         "parsed_verifier_config": parsed_verifier_projection,
         "verifier_tests_files": verifier_tests_files,
     }
+    ver_phase_net = str(ver_sec.get("network_mode") or "")
+    ver_phase_hosts = sorted(str(x) for x in (ver_sec.get("allowed_hosts") or []))
+    ver_env_hosts = sorted(str(x) for x in (ver_env_sec.get("allowed_hosts") or []))
+    if ver_phase_net:
+        verifier_projection["verifier_phase_network_mode"] = ver_phase_net
+    if ver_phase_hosts:
+        verifier_projection["verifier_phase_allowed_hosts"] = ver_phase_hosts
+    if ver_env_hosts:
+        verifier_projection["verifier_env_allowed_hosts"] = ver_env_hosts
     answering_projection = {
         "top_version": str(toml_doc.get("version") or ""),
         "task_name": str(task_sec.get("name") or ""),
@@ -266,9 +275,19 @@ def validate_task_dir_verifier_policy(
         )
     v_net = str(eff_info.get("verifier_network_mode") or "")
     res_v_net = str(eff_info.get("resolved_verifier_network_mode") or "")
-    if v_net not in {"no-network", "none"} or res_v_net not in {"no-network", "none"}:
+    v_phase_net = str(eff_info.get("verifier_phase_network_mode") or "")
+    v_phase_hosts = list(eff_info.get("verifier_phase_allowed_hosts") or ())
+    v_env_hosts = list(eff_info.get("verifier_env_allowed_hosts") or ())
+    if (
+        v_net not in {"no-network", "none"}
+        or res_v_net not in {"no-network", "none"}
+        or (v_phase_net and v_phase_net not in {"no-network", "none"})
+        or v_phase_hosts
+        or v_env_hosts
+    ):
         raise RegradeGuardError(
-            f"Target task.toml requires explicit offline verifier.environment.network_mode='no-network' (raw={v_net!r}, resolved={res_v_net!r})",
+            f"Target task.toml requires explicit offline verifier.environment.network_mode='no-network' with no verifier allowlist "
+            f"(raw={v_net!r}, resolved={res_v_net!r}, phase={v_phase_net!r}, hosts={v_phase_hosts or v_env_hosts!r})",
             code="untrusted_verifier_environment_drift",
         )
     v_img = str(eff_info.get("verifier_docker_image") or "")

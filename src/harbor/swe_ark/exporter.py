@@ -170,6 +170,12 @@ def export_harbor_task_for_attempt(
         artifact_items.append("{ " + ", ".join(parts) + " }")
     artifacts_toml = f"artifacts = [{', '.join(artifact_items)}]\n\n"
 
+    env_network_lines = f"network_mode = {json.dumps(start_ref.agent_network_mode)}\n"
+    if start_ref.agent_network_mode == "allowlist" and start_ref.agent_allowed_hosts:
+        env_network_lines += (
+            f"allowed_hosts = {json.dumps(list(start_ref.agent_allowed_hosts))}\n"
+        )
+
     task_toml = (
         artifacts_toml
         + "[task]\n"
@@ -182,7 +188,8 @@ def export_harbor_task_for_attempt(
         + "[environment]\n"
         + f"docker_image = {json.dumps(pinned_agent_img)}\n"
         + 'workdir = "/workspace"\n'
-        + 'network_mode = "no-network"\n\n'
+        + env_network_lines
+        + "\n"
         + "[verifier]\n"
         + 'environment_mode = "separate"\n'
         + f"timeout_sec = {float(verifier_timeout_sec):.1f}\n\n"

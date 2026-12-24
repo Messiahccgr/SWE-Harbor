@@ -36,6 +36,13 @@ DOCKER_IMPORT_PATH = "harbor.swe_ark.docker_env:SWEArkDockerEnvironment"
 
 class SWEArkDockerEnvironment(SWEHarborDockerEnvironment):
     @override
+    def _is_verifier_role(self) -> bool:
+        return (
+            not self._enable_environment_dir_upload
+            or self.environment_dir.name == "tests"
+        )
+
+    @override
     def stage_public_seed(self, root: Path) -> dict[str, str] | None:
         doc = read_authorized_seed(self.environment_dir, fixture=False)
         if doc is None:

@@ -20,6 +20,52 @@ Use `--continuous` only for E2 graphs with a handoff plan. Harbor transfers the 
 
 Use `--agent-config PATH` only with an operator-approved Harbor `AgentConfig` JSON file. Harbor loads the agent adapter on the host, where it may use credentials or external services. Tools installed inside the task container run under the container's network policy.
 
+## Running containerized coding agents (allowlist + offline bundle)
+
+By default, both agent and verifier containers run with `--network none`. To run containerized CLI agents (such as `codex`, `claude-code`, or other Harbor `BaseInstalledAgent` adapters) without rebuilding task images or opening public internet access:
+
+1. **Build Harbor's egress-control sidecar once locally** (uses Linux `nftables` + `gost` SNI/Host allowlisting):
+
+```bash
+docker build -t harbor-prebuilt:harbor-docker-egress-control-sidecar \
+  src/harbor/environments/docker/harbor-docker-egress-control-sidecar
+```
+
+2. **Package an offline agent binary or directory** (injected read-only into `/opt/swe-agent` and symlinked to `/usr/local/bin` before the agent starts; its SHA-256 is bound into `answer_fingerprint`):
+
+```bash
+.venv/bin/harbor swe-ark pack-agent "$(command -v codex)" \
+  --output-dir "$STATE/bundles/codex" --name codex
+```
+
+3. **Run the mandatory pre-evaluation network fence and bundle check** before starting a benchmark run. This verifies static allowlist rules (rejecting wildcards, code hosts like `github.com`, package registries, search engines, and metadata IPs), proves non-allowlisted traffic (`github.com:443`, `1.1.1.1:443`) is blocked inside the container, proves the allowlisted LLM endpoint is reachable, and verifies injected binaries execute as UID `65532`:
+
+```bash
+.venv/bin/harbor swe-ark check-network \
+  --image "$IMAGE_REF" \
+  --network-mode allowlist \
+  --allow-host ark.cn-beijing.volces.com \
+  --preflight-url https://ark.cn-beijing.volces.com/api/v3 \
+  --agent-bundle "$STATE/bundles/codex"
+```
+
+4. **Run the release with the allowlist and offline bundle** (set `"skip_install": true` in your `AgentConfig` `kwargs` so the agent uses the injected binary instead of attempting online installation; the separate verifier container always stays strictly `--network none` with no agent bundle injected):
+
+```bash
+.venv/bin/harbor swe-ark run-docker "$BUNDLE" \
+  --expected-sha256 "$RELEASE_SHA256" --state-dir "$STATE" --run-id live-codex \
+  --agent-config "$STATE/codex-agent.json" \
+  --agent-network-mode allowlist \
+  --allow-host ark.cn-beijing.volces.com \
+  --preflight-url https://ark.cn-beijing.volces.com/api/v3 \
+  --agent-bundle "$STATE/bundles/codex"
+```
+
+When routing through a host-side LLM gateway via `--allow-host host.docker.internal`, also pass `--preflight-url http://host.docker.internal:<port>/...` and avoid exposing unrelated services on `0.0.0.0`.
+
+> [!NOTE]
+> - The upstream `harbor-docker-egress-control-sidecar` enforces TCP allowlisting via `nftables` + `gost` SNI/Host inspection; it permits DNS to the container's configured resolver and ICMP, and hostname rules (including `host.docker.internal`) are port-agnostic. Use an isolated gateway host or a dedicated hardened sidecar when strict DNS/port isolation is required.
+> - Multi-file Python virtualenv bundles (`mini-swe-agent`, `aider`, `swe-agent`) automatically keep reserved helper binaries (`python3`, `pip`, `pytest`, etc.) isolated inside `/opt/swe-agent/bin` without overwriting `/usr/local/bin`. Agents that hardcode custom paths or require a named `/etc/passwd` user for UID `65532` (such as `openhands`) need image-level or adapter-specific support.
 
 The JSON output includes `grades`, `summary` and full-denominator `accounting`. An exit code of zero means that every planned position received a decision. A failed submission can therefore be part of a successful run. The score is 1 for a verified pass, 0 for a proven failure and null when evidence is insufficient. Inspect the per-attempt reason for unstarted, blocked or indeterminate positions.
 
