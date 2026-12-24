@@ -56,8 +56,18 @@ from harbor.swe_harbor.manifest import (
     reconcile_hop1_on_host,
     reconcile_hop2_in_verifier_env,
 )
+from harbor.swe_harbor.native import (
+    NATIVE_COMMANDS,
+    native_probe_for,
+    parse_report,
+    supports_native_step,
+)
 from harbor.swe_harbor.overlay import is_exclusive_verifier_test_path
-from harbor.swe_harbor.portable_ast import portable_ast_dump
+from harbor.swe_harbor.portable_ast import (
+    inherited_unittest_methods,
+    portable_ast_dump,
+    unittest_classes,
+)
 from harbor.swe_harbor.registry import (
     ActiveAttemptRuntime,
     TrustedControlStore,
@@ -129,6 +139,7 @@ def resolve_test_parser(
         "pytest_plugin_v1": "pytest",
         "evalcraft_parser.v1": "pytest",
         "junit_xml": "junit_xml",
+        **{name: name for name in NATIVE_COMMANDS},
     }
     declared = [
         step[key] for key in ("parser_kind", "parser") if step.get(key) is not None
@@ -139,7 +150,12 @@ def resolve_test_parser(
             f"Unsupported or conflicting test parsers {declared!r}",
             code="unsupported_test_parser",
         )
-    return "junit_xml" if "junit_xml" in selected else "pytest"
+    parser = next(iter(selected))
+    if parser in NATIVE_COMMANDS and not supports_native_step(step, str(parser)):
+        raise TrustedConfigError(
+            "Unsupported native suite command", code="invalid_native_command"
+        )
+    return str(parser)
 
 
 def runtime_file_path(step: dict[str, Any], field: str) -> str | None:
@@ -455,6 +471,7 @@ def compute_python_test_module_digests(
         except SyntaxError:
             has_syntax_err = True
 
+    cases = unittest_classes(parsed_mods)
     helper_rels_present = set(parsed_mods) & allowed_helpers
     # Entry = (dumped, direct, bare_calls, chain_calls, loc_s_imp, loc_m_imp, loc_st_imp, param_names)
     type _FnEntry = tuple[
@@ -521,23 +538,42 @@ def compute_python_test_module_digests(
                 if node.name.startswith("test"):
                     test_defs[k] = entry
             elif isinstance(node, ast.ClassDef):
-                class_bases[(rel, node.name)] = [
-                    b.id for b in node.bases if isinstance(b, ast.Name)
+                # Mirror the probe's qualified pytest node IDs. Two nested
+                # classes can have methods with the same name and different ASTs.
+                classes = [
+                    (
+                        node,
+                        node.name,
+                        node.name.startswith("Test") or (rel, node.name) in cases,
+                    )
                 ]
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        entry_m = _build_fn_entry(rel, item)
-                        km = (rel, node.name, item.name)
-                        if is_helper_mod:
-                            defs[km] = entry_m
-                        if node.name.startswith("Test") and item.name.startswith(
-                            "test"
-                        ):
-                            test_defs[km] = entry_m
+                while classes:
+                    cls, qualified, collected = classes.pop()
+                    class_bases[(rel, qualified)] = [
+                        b.id for b in cls.bases if isinstance(b, ast.Name)
+                    ]
+                    for item in cls.body:
+                        if isinstance(item, ast.ClassDef):
+                            classes.append(
+                                (
+                                    item,
+                                    f"{qualified}::{item.name}",
+                                    collected and item.name.startswith("Test"),
+                                )
+                            )
+                        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            entry_m = _build_fn_entry(rel, item)
+                            km = (rel, qualified, item.name)
+                            if is_helper_mod:
+                                defs[km] = entry_m
+                            if collected and item.name.startswith("test"):
+                                test_defs[km] = entry_m
         sym_imports[rel] = s_imp
         mod_imports[rel] = m_imp
         star_imports[rel] = st_imp
 
+    for rel, child, parent, name in inherited_unittest_methods(cases, parsed_mods):
+        test_defs[(rel, child, name)] = test_defs[(rel, parent, name)]
     all_callable_entries = {**defs, **test_defs}
     methods_by_class: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
     for d_key in defs:
@@ -1104,6 +1140,33 @@ _EVENTS = []
 _COLLECT_LOADED = {}
 _FAILURE_DETAILS = {}
 _COLLECTED_DIGESTS = {}
+_DISPLAY_IDS = {}
+
+# These absolute file paths must also work on Python 3.8, before Path.is_relative_to.
+def _test_id_map(items, ws_root):
+    # Map the collected module's own absolute path in a parameter to its workspace path.
+    display = {}
+    owners = {}
+    for item in items:
+        raw = item.nodeid
+        public = raw
+        head, sep, param = raw.partition("[")
+        rel = head.partition("::")[0]
+        if sep and param.endswith("]") and rel.endswith(".py"):
+            source = ws_root / rel
+            path = getattr(item, "path", None)
+            if (
+                path is not None and ws_root in source.parents
+                and source.resolve() == source == Path(path).resolve()
+                and not Path(rel).is_absolute() and Path(rel).as_posix() == rel
+                and param.startswith(str(source))
+                and re.fullmatch(r"(?::[\w.]+)?\]", param[len(str(source)):])
+            ):
+                public = head + "[/workspace/" + rel + param[len(str(source)):]
+        if owners.setdefault(public, raw) != raw:
+            raise ValueError("Ambiguous workspace-relative pytest parameter")
+        display[raw] = public
+    return display
 
 _DEDICATED_TEST_DIRS = frozenset(
     {
@@ -1309,7 +1372,7 @@ def _compute_session_test_digests(items):
         if raw_p is not None:
             fp = Path(str(raw_p)).resolve()
             if fp.is_file():
-                rel = fp.relative_to(ws_root).as_posix() if fp.is_relative_to(ws_root) else item.nodeid.split("::", 1)[0]
+                rel = fp.relative_to(ws_root).as_posix() if ws_root in fp.parents else item.nodeid.split("::", 1)[0]
                 if rel not in py_sources:
                     dec_txt = _decode_py_bytes_strict(fp.read_bytes())
                     if dec_txt is not None:
@@ -1323,6 +1386,7 @@ def _compute_session_test_digests(items):
             parsed_mods[rel] = ast.parse(text)
         except SyntaxError:
             continue
+    cases = unittest_classes(parsed_mods)
     helper_rels_present = set(parsed_mods) & helper_rels
     defs = {}
     test_defs = {}
@@ -1374,19 +1438,26 @@ def _compute_session_test_digests(items):
                 if node.name.startswith("test"):
                     test_defs[k] = entry
             elif isinstance(node, ast.ClassDef):
-                class_bases[(rel, node.name)] = [b.id for b in node.bases if isinstance(b, ast.Name)]
-                for elem in node.body:
-                    if isinstance(elem, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        entry_m = _build_fn_entry(rel, elem)
-                        km = (rel, node.name, elem.name)
-                        if is_helper_mod:
-                            defs[km] = entry_m
-                        if node.name.startswith("Test") and elem.name.startswith("test"):
-                            test_defs[km] = entry_m
+                classes = [(node, node.name, node.name.startswith("Test") or (rel, node.name) in cases)]
+                while classes:
+                    cls, qualified, collected = classes.pop()
+                    class_bases[(rel, qualified)] = [b.id for b in cls.bases if isinstance(b, ast.Name)]
+                    for elem in cls.body:
+                        if isinstance(elem, ast.ClassDef):
+                            classes.append((elem, f"{qualified}::{elem.name}", collected and elem.name.startswith("Test")))
+                        elif isinstance(elem, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            entry_m = _build_fn_entry(rel, elem)
+                            km = (rel, qualified, elem.name)
+                            if is_helper_mod:
+                                defs[km] = entry_m
+                            if collected and elem.name.startswith("test"):
+                                test_defs[km] = entry_m
         sym_imports[rel] = s_imp
         mod_imports[rel] = m_imp
         star_imports[rel] = st_imp
 
+    for rel, child, parent, name in inherited_unittest_methods(cases, parsed_mods):
+        test_defs[(rel, child, name)] = test_defs[(rel, parent, name)]
     all_callable_entries = {**defs, **test_defs}
     methods_by_class = {}
     for d_key in defs:
@@ -1530,6 +1601,7 @@ def _compute_session_test_digests(items):
 
 def pytest_collection_modifyitems(session, config, items):
     digests_by_id, ws_root = _compute_session_test_digests(items)
+    _DISPLAY_IDS.update(_test_id_map(items, ws_root))
     for item in items:
         base_nid = item.nodeid.split("[", 1)[0]
         info = digests_by_id.get(base_nid)
@@ -1537,13 +1609,24 @@ def pytest_collection_modifyitems(session, config, items):
             raw_p = getattr(item, "path", None) or getattr(item, "fspath", None)
             if raw_p is not None:
                 fp = Path(str(raw_p)).resolve()
-                if fp.is_relative_to(ws_root):
+                if ws_root in fp.parents:
                     rel = fp.relative_to(ws_root).as_posix()
                     tail = "::".join(base_nid.split("::")[1:])
                     info = digests_by_id.get(f"{rel}::{tail}" if tail else rel)
+        if info is None and item.nodeid.endswith(".txt"):
+            # Pytest collects one file-backed doctest per text file. Bind the complete file.
+            from _pytest.doctest import DoctestItem
+            if isinstance(item, DoctestItem):
+                fp = Path(str(item.fspath)).resolve()
+                if ws_root in fp.parents and fp.name.startswith("test") and fp.suffix == ".txt":
+                    rel = fp.relative_to(ws_root).as_posix()
+                    if (item.nodeid == rel + "::" + fp.name and _is_excl_test_path(rel)
+                            and Path(item.dtest.filename).resolve() == fp and item.dtest.examples):
+                        info = {"ast_sha256": hashlib.sha256(fp.read_bytes()).hexdigest(),
+                                "has_assertion": any(ex.want for ex in item.dtest.examples)}
         if info is not None:
             # R12: Record ONLY exact collected `item.nodeid` (NEVER base function alias for parameterized items)!
-            _COLLECTED_DIGESTS[item.nodeid] = dict(info)
+            _COLLECTED_DIGESTS[_DISPLAY_IDS[item.nodeid]] = dict(info)
 
 def pytest_collectreport(report):
     if report.failed:
@@ -1572,30 +1655,31 @@ def pytest_runtest_makereport(item, call):
                 or exc_type in ("AssertionError", "Failed")
             )
         )
-        _FAILURE_DETAILS[item.nodeid] = {
+        _FAILURE_DETAILS[_DISPLAY_IDS.get(item.nodeid, item.nodeid)] = {
             "when": call.when,
             "exc_type": str(exc_type),
             "is_assertion": is_assert,
         }
 
 def pytest_runtest_logreport(report):
+    case_id = _DISPLAY_IDS.get(report.nodeid, report.nodeid)
     if report.when == "call":
         st = "pass" if report.passed else ("skip" if report.skipped else "fail")
-        _EVENTS.append({"id": report.nodeid, "when": "call", "status": st})
+        _EVENTS.append({"id": case_id, "when": "call", "status": st})
     elif report.when in ("setup", "teardown") and (report.failed or report.skipped):
         st = "skip" if report.skipped else ("error" if report.when == "setup" else "fail")
-        _EVENTS.append({"id": report.nodeid, "when": report.when, "status": st})
+        _EVENTS.append({"id": case_id, "when": report.when, "status": st})
 
 def _record_runtime_path(fp: Path, ws_root: Path, comp_root: Path, loaded: dict):
     try:
         rp = fp.resolve()
         if not rp.is_file():
             return
-        if rp.is_relative_to(ws_root):
+        if ws_root in rp.parents:
             rel = rp.relative_to(ws_root).as_posix()
             d = hashlib.sha256(rp.read_bytes()).hexdigest()
             loaded[f"primary:{rel}"] = d
-        elif rp.is_relative_to(comp_root):
+        elif comp_root in rp.parents:
             rel = rp.relative_to(comp_root).as_posix()
             d = hashlib.sha256(rp.read_bytes()).hexdigest()
             loaded[f"companion:{rel}"] = d
@@ -1698,7 +1782,7 @@ def _find_group_pids():
                 found.append(pid)
                 continue
             cwd_p = Path(os.readlink(entry / "cwd")).resolve()
-            if cwd_p == groot or cwd_p.is_relative_to(groot):
+            if cwd_p == groot or groot in cwd_p.parents:
                 found.append(pid)
         except Exception:
             pass
@@ -2577,6 +2661,8 @@ def _validate_and_ingest_pytest_report_doc(
 
 def _finalize_parsed_instances(
     statuses_by_id: dict[str, list[TestInstanceOutcome]],
+    *,
+    aliases: bool = True,
 ) -> tuple[dict[str, TestInstanceOutcome], tuple[str, ...]]:
     """Collapse per-ID events without silent last-write-wins overwrites, adding unambiguous short aliases."""
     contradictions: list[str] = []
@@ -2585,7 +2671,9 @@ def _finalize_parsed_instances(
         if len(set(st_list)) > 1 or len(st_list) > 1:
             contradictions.append(tid)
         canonical[tid] = st_list[0]
-    aliased: dict[str, TestInstanceOutcome] = _add_unambiguous_short_aliases(canonical)
+    aliased: dict[str, TestInstanceOutcome] = (
+        _add_unambiguous_short_aliases(canonical) if aliases else canonical
+    )
     return aliased, tuple(sorted(contradictions))
 
 
@@ -3060,6 +3148,15 @@ class SWEHarborVerifier(BaseVerifier):
                         ):
                             eff_argv.extend(["-p", "swe_hb_pytest_plugin"])
 
+                    if step_parser in NATIVE_COMMANDS:
+                        eff_argv = [
+                            "python3",
+                            "-I",
+                            "-c",
+                            native_probe_for(tuple(eff_argv), env=raw_allowlist),
+                            step_parser,
+                            *eff_argv,
+                        ]
                     cmd_str = " ".join(shlex.quote(a) for a in eff_argv)
                     t_sec = int(cmd_spec.get("timeout_sec") or group.timeout_sec)
                     r = await self.environment.exec(
@@ -3149,7 +3246,58 @@ class SWEHarborVerifier(BaseVerifier):
                             step_report_sha256s[rep_rel_key] = xml_sha
                             raw_outputs[-1]["report_sha256"] = xml_sha
                             raw_outputs[-1]["report_relpath"] = rep_rel_key
-                        if step_parser == "pytest" or is_pytest_invocation:
+                        if step_parser in NATIVE_COMMANDS:
+                            host_native = host_tmp / f"step_{step_idx}_native.json"
+                            try:
+                                await self.environment.download_file(
+                                    report_container_p, host_native
+                                )
+                                if (
+                                    not host_native.is_file()
+                                    or host_native.is_symlink()
+                                ):
+                                    raise ValueError("Missing native report")
+                                raw_native = host_native.read_bytes()
+                                step_inst_map, step_loaded_map = parse_report(
+                                    raw_native,
+                                    parser=step_parser,
+                                    expected_argv=tuple(cmd_spec["argv"]),
+                                    suite=group.assembled_repo_trees["primary"],
+                                    attempt=attempt.attempt_id,
+                                    generation=attempt.run_generation,
+                                    plan=plan.plan_sha256,
+                                    group=group.group_id,
+                                    index=step_idx,
+                                    alias=step_repo_alias,
+                                    nonce=step_nonce,
+                                    rc=r.return_code,
+                                )
+                            except (
+                                TypeError,
+                                ValueError,
+                                KeyError,
+                                OSError,
+                                RuntimeError,
+                            ) as exc:
+                                exec_status = "unparsed_or_empty_report"
+                                failed_phase = "test"
+                                infra_err = f"invalid_native_evidence:step_{step_idx}:{type(exc).__name__}"
+                                break
+                            rep_fname = f"gen{attempt.run_generation}_{safe_grp}_step{step_idx}.json"
+                            (raw_reports_dir / rep_fname).write_bytes(raw_native)
+                            rep_rel_key = f"raw_reports/{rep_fname}"
+                            rep_sha = sha256_bytes(raw_native)
+                            step_report_sha256s[rep_rel_key] = rep_sha
+                            raw_outputs[-1].update(
+                                report_sha256=rep_sha, report_relpath=rep_rel_key
+                            )
+                            for name, state in step_inst_map.items():
+                                statuses_by_id.setdefault(name, []).append(state)
+                            step_call_count = len(step_inst_map)
+                            loaded_sources.update(step_loaded_map)
+                            verified_test_step_count += 1
+                            attribution_proven = True
+                        elif step_parser == "pytest" or is_pytest_invocation:
                             host_rep_p = host_tmp / f"step_{step_idx}_report.json"
                             try:
                                 await self.environment.download_file(
@@ -3295,7 +3443,13 @@ class SWEHarborVerifier(BaseVerifier):
                     attribution_proven = False
                     infra_err = f"group_cleanup_exception:{cln_exc}"
 
-        instance_results, contradictions = _finalize_parsed_instances(statuses_by_id)
+        native = any(
+            resolve_test_parser(step, group.parser_version) in NATIVE_COMMANDS
+            for step in group.test_commands
+        )
+        instance_results, contradictions = _finalize_parsed_instances(
+            statuses_by_id, aliases=not native
+        )
         pytest_scoped_outcomes = {
             k: v for k, v in instance_results.items() if k in collected_test_digests
         }
@@ -3635,6 +3789,35 @@ def verify_observations_against_raw_reports(
                     != _collection_missing_modules(rep_doc)
                 ):
                     return f"step_observation_contradicts_raw_report:{rep_rel}"
+            elif s_parser in NATIVE_COMMANDS:
+                try:
+                    native_results, native_files = parse_report(
+                        raw_b,
+                        parser=s_parser,
+                        expected_argv=tuple(
+                            grp.test_commands[s_idx - base_off]["argv"]
+                        ),
+                        suite=grp.assembled_repo_trees["primary"],
+                        attempt=obs.attempt_id,
+                        generation=obs.run_generation,
+                        plan=obs.plan_sha256,
+                        group=grp.group_id,
+                        index=s_idx,
+                        alias=s_repo,
+                        nonce=None,
+                        rc=obs.command_return_codes[t_i],
+                    )
+                except (TypeError, ValueError, KeyError, UnicodeError):
+                    return f"malformed_native_report:{rep_rel}"
+                if (
+                    so.get("instance_results") != native_results
+                    or so.get("call_count") != len(native_results)
+                    or so.get("loaded_sources") != native_files
+                ):
+                    return f"native_step_contradicts_raw_report:{rep_rel}"
+                for name, state in native_results.items():
+                    statuses_by_id.setdefault(name, []).append(state)
+                loaded_sources.update(native_files)
             elif s_parser == "junit_xml":
                 j_step: dict[str, list[TestInstanceOutcome]] = {}
                 if not _parse_junit_xml_bytes(
@@ -3649,7 +3832,10 @@ def verify_observations_against_raw_reports(
             else:
                 return f"unsupported_step_parser_on_replay:{s_parser}"
 
-        re_inst, re_contra = _finalize_parsed_instances(statuses_by_id)
+        native = any(step[4] in NATIVE_COMMANDS for step in planned_steps)
+        re_inst, re_contra = _finalize_parsed_instances(
+            statuses_by_id, aliases=not native
+        )
         re_pytest_outcomes = {
             k: v for k, v in re_inst.items() if k in collected_digests
         }

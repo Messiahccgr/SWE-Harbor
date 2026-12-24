@@ -20,14 +20,36 @@ Use `--continuous` only for E2 graphs with a handoff plan. Harbor transfers the 
 
 Use `--agent-config PATH` only with an operator-approved Harbor `AgentConfig` JSON file. Harbor loads the agent adapter on the host, where it may use credentials or external services. Tools installed inside the task container run under the container's network policy.
 
+
 The JSON output includes `grades`, `summary` and full-denominator `accounting`. An exit code of zero means that every planned position received a decision. A failed submission can therefore be part of a successful run. The score is 1 for a verified pass, 0 for a proven failure and null when evidence is insufficient. Inspect the per-attempt reason for unstarted, blocked or indeterminate positions.
 
 ## Image and execution requirements
 
 - Use a local Linux Docker daemon and preloaded images with a repository digest such as `example/repo@sha256:<64 hex digits>`. Confirm local availability with `docker image inspect "$IMAGE_REF"`. Tag-only references, Dockerfile builds, declared image volumes and host mounts are unsupported. The runner disables network access and image pulls.
+- A pinned image with the label `io.swe-ark.loopback-host=demo.robustperception.io` gets a local alias for `127.0.0.1` in each new container. This supports offline suites that use a local Prometheus server. Include the server, its license and its configuration in the image. Have the runtime plan start the service and check a real scrape before running tests in each execution group.
+- The offline workflow SDK suite uses `io.swe-ark.loopback-host=raw.githubusercontent.com` only together with the reviewed `io.swe-ark.workflow-fixture` source digest. Keep the container offline. Verify the executable and the two workflow documents against their digests, then check both HTTPS responses and a missing path in each group. The test plan uses `PWD=/tmp/sdk-go` and `SSL_CERT_FILE=/tmp/workflow-test.pem`, remapped to the group's private temporary directory. Create the project alias there with an absolute target equal to the group's workspace and copy only the temporary public certificate. The Go probe discovers sources in the physical checkout and checks directory identity before running the unchanged suite through that alias. Unknown hosts and inconsistent labels are rejected. Unlabelled images keep their default host configuration.
+- For Go readers that open an unreachable URL as a local path, pass the verified recipe's `go_json_fallbacks` array as JSON in the Go test step's `SWE_ARK_GO_JSON_FALLBACKS` environment entry. The native probe checks the source, SHA-256 and empty destination namespace before copying each existing testdata document into the temporary checkout. The probe removes the entry from the test process environment. Use this only for the offline file fallback, separately from the HTTPS service.
 - The image needs `/bin/sh`, `/bin/bash`, standard Linux utilities including `sleep infinity`, Python 3, Git, pytest and all task dependencies. Keep hidden tests, solutions and host credentials out of images. The agent and test commands use UID/GID 65532. Trusted staging and cleanup commands use the container administrator.
 - The structured Docker runner supports pytest invocations, including `python3 -m pytest`, and the Stage 2 pytest + JUnit XML plan. A declared XML event file must be freshly produced and agree with the pytest report. A required local binary needs an executable mapping matching the staged or built file. Unknown parsers and test commands lacking a supported source probe are rejected before the agent runs.
 - The agent container stops before transfer. Both the host and a separate verifier reconcile the wire copy with the frozen manifest. Each execution group then starts from a fresh image and receives its own assembled trees and read-only inputs. Test processes can read `SWE_HARBOR_WORKSPACE_DIR`, `SWE_HARBOR_COMPANIONS_DIR` and `SWE_HARBOR_INPUTS_DIR`.
+
+### Go, Rust and TypeScript
+
+For these parsers the plan must contain a single test command on the primary repository at `/workspace`. The verifier checks raw framework output against the command, exit code, attempt, plan, group, step and source bytes. It preserves complete test IDs when two tests share a short name.
+
+| Parser | Complete test command | Source evidence |
+|---|---|---|
+| `go_test_json` | `go test -json -count=1 ./...` | Files selected by `go list` for tested packages |
+| `cargo_test_output` | `cargo test --frozen --no-fail-fast` | Compiler dependency records for the build |
+| `jest_json` | `npm --silent test -- --json --runInBand` | Local TypeScript modules loaded by V8 |
+
+The default Jest plan uses a package test script of `jest` and may add `--testLocationInResults` for assertion locations. The verifier sets the output file. A filter that selects a subset of tests invalidates the plan.
+
+The CommonJS coverage plan accepts two full-suite entry points. A package with `test` set to `jest --coverage` may run its plain `jest` alias with `--coverage`. A package with `test` set to `jest` may use a `test-coverage` alias set to `jest --coverage`. Both commands use `--json --maxWorkers=2 --testLocationInResults`. The verifier checks the manifest digest and matches each CLI result with its recorded invocation, including its location, status and failure details. Retries, missing history and mismatched reports invalidate the run. V8 records which source files ran. These checks do not measure branch coverage.
+
+Some TypeScript projects ship product APIs under `src/testing/`. The verifier determines their role from the sealed primary workspace, witness patch and overlay plan. A qualifying source must already exist, change in the witness, and expose a named API through a stable export or a verified caller in both trees. The candidate cannot declare a file to be a product API. Test files, test overlays and protected anchors retain their protections. The modification guard and similarity calculation use the same set of approved sources.
+
+Before accepting a graph, compare a no-op and a known solution at every position, regrade the solution from its evidence and run the graph in order. Keep the release bundle, its expected SHA-256 and the pinned image references together. A complete no-op run should report every planned position as judgeable with zero solved positions.
 
 ## Resume and regrade
 
@@ -68,10 +90,9 @@ Explicitly select Docker for repository evaluation. Omitting `environment_config
 
 ## Regression tests
 
-The standalone tests generate a small calculator graph. To include Docker tests, set `SWE_ARK_DOCKER_IMAGE` to a local image digest reference meeting the requirements above. The Docker cases exercise empty, correct and wrong submissions, replay, regrading, isolation, resume, self-tests and binary loading. They skip when the image variable is unset.
+Set `SWE_ARK_DOCKER_IMAGE` to a local digest reference meeting the prerequisites above to include real Docker cases. These tests exercise normal, empty and wrong submissions, structured replay, regrade, native CLI resume, self-tests, binary loading, joint delivery and J3 cross-repository execution. The suite also includes synthetic routing checks for all 20 scenarios. A routing check alone does not establish production readiness for a real repository.
 
 ```bash
-uv sync --locked --no-dev --group swe-test
 export SWE_ARK_DOCKER_IMAGE="$IMAGE_REF"
-.venv/bin/python -m pytest tests/swe_ark tests/unit/test_ark_statement_scope.py -q -n 4
+PYTHONPATH=src .venv/bin/python -m pytest tests/swe_ark -q -n 6
 ```

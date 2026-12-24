@@ -319,16 +319,17 @@ def build_filtered_tree_diff(
     *,
     base_modes: dict[str, str] | None = None,
     submitted_modes: dict[str, str] | None = None,
+    testing_api: frozenset[str] = frozenset(),
 ) -> str:
     filtered_base = {
         validate_safe_bundle_relpath(k, forbid_git=True): v
         for k, v in base_tree.items()
-        if not is_test_file(k) and not is_irrelevant(k)
+        if (not is_test_file(k) or k in testing_api) and not is_irrelevant(k)
     }
     filtered_sub = {
         validate_safe_bundle_relpath(k, forbid_git=True): v
         for k, v in submitted_tree.items()
-        if not is_test_file(k) and not is_irrelevant(k)
+        if (not is_test_file(k) or k in testing_api) and not is_irrelevant(k)
     }
     base_modes = base_modes or {}
     submitted_modes = submitted_modes or {}

@@ -51,6 +51,30 @@ def is_pinned_docker_image(image_ref: str) -> bool:
     return _PIN.fullmatch(image_ref) is not None
 
 
+def _loopback_args(labels: dict[str, str] | None) -> tuple[str, ...]:
+    """Mirror the builder's offline service alias from the pinned image."""
+    key = "io.swe-ark.loopback-host"
+    fixture = "io.swe-ark.workflow-fixture"
+    if labels is not None and fixture in labels:
+        if (
+            labels.get(key) != "raw.githubusercontent.com"
+            or labels[fixture]
+            != "ab85f2a91cc9c2e3f9744d17c08a4015aed65635e2b9e5ccad2372881d9f0834"
+        ):
+            raise TrustedConfigError(
+                "Unsupported offline service fixture", code="unsupported_loopback_host"
+            )
+        return ("--add-host=raw.githubusercontent.com:127.0.0.1",)
+    if labels is None or key not in labels:
+        return ()
+    if labels[key] != "demo.robustperception.io":
+        raise TrustedConfigError(
+            "Unsupported offline service alias", code="unsupported_loopback_host"
+        )
+    return ("--add-host=demo.robustperception.io:127.0.0.1",)
+
+
+
 def _absolute(path: str) -> str:
     if (
         not path.startswith("/")
@@ -152,6 +176,7 @@ class SWEHarborDockerEnvironment(BaseEnvironment):
         self._created = False
         self._stopped = False
         self._verifier = False
+        self._service_hosts: tuple[str, ...] = ()
         self._history: list[dict[str, Any]] = []
         self._receipts: list[dict[str, Any]] = []
         self._temp: tempfile.TemporaryDirectory[str] | None = None
@@ -289,6 +314,7 @@ class SWEHarborDockerEnvironment(BaseEnvironment):
                 raise TrustedConfigError(
                     "Use a Linux image without volumes", code="unsupported_docker_image"
                 )
+            self._service_hosts = _loopback_args(spec["Config"].get("Labels"))
             await self._create_container()
             if roots is not None:
                 await self._docker("cp", f"{seed}/.", f"{self._name}:/")
@@ -319,6 +345,7 @@ class SWEHarborDockerEnvironment(BaseEnvironment):
             "swe-harbor.trial=true",
             "--network",
             "none",
+            *self._service_hosts,
             "--pull",
             "never",
             "--security-opt",

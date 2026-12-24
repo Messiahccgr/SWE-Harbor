@@ -64,6 +64,7 @@ from harbor.swe_harbor.manifest import (
     artifact_destination_for_alias,
     export_source_for_alias,
 )
+from harbor.swe_harbor.native import NATIVE_COMMANDS, supports_native_step
 from harbor.swe_harbor.overlay import (
     OverlayPlanCorruptError,
     apply_unified_patch_to_tree_with_modes,
@@ -460,8 +461,16 @@ def validate_runtime_plan(
     if not tests:
         raise TrustedConfigError("No test commands", code="missing_test_step")
     for step in tests:
-        resolve_test_parser(step)
-        if require_source_probe and not strip_pytest_launcher_prefix(step["argv"])[0]:
+        parser = resolve_test_parser(step)
+        if parser in NATIVE_COMMANDS and len(tests) != 1:
+            raise TrustedConfigError(
+                "Native suites require one complete test command",
+                code="invalid_native_command",
+            )
+        if require_source_probe and not (
+            strip_pytest_launcher_prefix(step["argv"])[0]
+            or supports_native_step(step, parser)
+        ):
             raise TrustedConfigError(
                 "This test command has no supported Docker source probe",
                 code="unsupported_source_probe",
@@ -536,6 +545,80 @@ def _derive_required_checks_from_spec(
     return True, "ok", all_req_list, f2p_req, p2p_req, n2p_req
 
 
+def _testing_api_sources(
+    base: dict[str, bytes],
+    witness: dict[str, bytes],
+    overlay: dict[str, Any],
+) -> frozenset[str]:
+    """Identify shipped TypeScript APIs using only verified release inputs."""
+    index = "src/testing/index.ts"
+    entry = base.get(index)
+    if entry is None or not entry or entry != witness.get(index):
+        return frozenset()
+    anchors = overlay.get("protected_anchors")
+    ops = overlay.get("ops")
+    if (
+        not isinstance(anchors, list)
+        or not anchors
+        or not isinstance(ops, list)
+        or not ops
+    ):
+        return frozenset()
+    reserved = {row["path"] for row in (*anchors, *ops)}
+    if not any(
+        p.startswith("src/testing/") and p.endswith((".spec.ts", ".test.ts"))
+        for p in reserved
+    ):
+        return frozenset()
+    # Only named exports from an unchanged public entry point, or a direct
+    # named import called by that module on both sides, establish ownership.
+    exports = re.compile(rb"(?m)^export (?:async )?function (\w+)\(")
+    named = re.compile(
+        rb"""(?m)^(import|export) \{ ([\w, ]+) \} from ['"]\./([\w/-]+)['"];?$"""
+    )
+    modules: dict[str, set[bytes]] = {}
+    for path, old in base.items():
+        if (
+            not path.startswith("src/testing/")
+            or not path.endswith(".ts")
+            or path.endswith(".d.ts")
+            or is_test_file(path.replace("src/testing/", "src/", 1))
+            or path not in witness
+        ):
+            continue
+        new = witness[path]
+        if any(
+            re.search(rb"(?m)^\s*(?:it|test|describe|expect)\s*[.(]", data)
+            for data in (old, new)
+        ):
+            continue
+        symbols = set(exports.findall(old)) & set(exports.findall(new))
+        if symbols:
+            modules[path] = symbols
+    public: set[str] = set()
+    for kind, names, module in named.findall(entry):
+        target = "src/testing/" + module.decode("ascii") + ".ts"
+        if kind == b"export" and modules.get(target, set()).intersection(
+            names.split(b", ")
+        ):
+            public.add(target)
+    sources = public.copy()
+    for caller in public:
+        for kind, names, module in set(named.findall(base[caller])) & set(
+            named.findall(witness[caller])
+        ):
+            if kind != b"import" or b"/" in module:
+                continue
+            target = str(
+                PurePosixPath(caller).with_name(module.decode("ascii") + ".ts")
+            )
+            for symbol in modules.get(target, set()).intersection(names.split(b", ")):
+                call = rb"\b" + re.escape(symbol) + rb"\("
+                if re.search(call, base[caller]) and re.search(call, witness[caller]):
+                    sources.add(target)
+    return frozenset(p for p in sources - reserved if base[p] != witness[p])
+
+
 def _decompose_product_only_tree(
     *,
     start_files: dict[str, bytes],
@@ -544,16 +627,17 @@ def _decompose_product_only_tree(
     submitted_modes: dict[str, str],
     overlay_plan: dict[str, Any] | None = None,
     restore_mixed_inline_tests: bool = False,
+    testing_api: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, bytes], dict[str, str]]:
     """Keep ONLY non-test changes from `submitted_files`, restoring baseline test files & mixed-file test regions (`B3`)."""
     out_files: dict[str, bytes] = {}
     out_modes: dict[str, str] = {}
     for rel, content in start_files.items():
-        if is_test_file(rel):
+        if is_test_file(rel) and rel not in testing_api:
             out_files[rel] = content
             out_modes[rel] = start_modes.get(rel, "100644")
     for rel, content in submitted_files.items():
-        if not is_test_file(rel):
+        if not is_test_file(rel) or rel in testing_api:
             out_files[rel] = content
             out_modes[rel] = submitted_modes.get(rel, "100644")
 
@@ -1465,13 +1549,39 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                 for ra in sorted(clean_extra_repos)
             ],
         ]
+        testing_api: frozenset[str] = frozenset()
+        if (
+            tkind == "product"
+            and allowed_roles == {"product"}
+            and not is_f2_refusal
+            and "src/testing/index.ts" in start_ws
+            and task_spec.get("witness_patch_path")
+            and task_spec.get("overlay_plan_path")
+        ):
+            original, original_modes = decode_tree_asset(
+                self._bundle.read_verified_json(binding["workspace_ref"]["path"])
+            )
+            reference, reference_modes = decode_tree_asset(
+                self._bundle.read_verified_json(str(task_spec["witness_patch_path"]))
+            )
+            verified_overlay = self._bundle.read_verified_json(
+                str(task_spec["overlay_plan_path"])
+            )
+            testing_api = frozenset(
+                p
+                for p in _testing_api_sources(original, reference, verified_overlay)
+                if original_modes.get(p) == reference_modes.get(p) == "100644"
+                and start_modes.get(p) == clean_modes.get(p) == "100644"
+                and p in start_ws
+                and p in clean_submitted
+            )
         for _ra, s_files, s_modes, c_files, c_modes in all_repo_pairs:
             for rel in sorted(set(s_files) | set(c_files)):
                 if s_files.get(rel) == c_files.get(rel) and s_modes.get(
                     rel
                 ) == c_modes.get(rel):
                     continue
-                if is_test_file(rel):
+                if is_test_file(rel) and not (_ra == "primary" and rel in testing_api):
                     if "tests" not in allowed_roles:
                         return _terminal(
                             "unresolved", f"unauthorized_test_file_modification:{rel}"
@@ -1488,6 +1598,7 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
             clean_submitted,
             base_modes=start_modes,
             submitted_modes=clean_modes,
+            testing_api=testing_api,
         )
 
         # F2 refusal / positive pre-execution checks
@@ -1616,6 +1727,7 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                 submitted_modes=clean_modes,
                 overlay_plan=ov_plan_doc,
                 restore_mixed_inline_tests=("tests" in allowed_roles),
+                testing_api=testing_api,
             )
             extra_prod_repos: dict[str, dict[str, bytes]] = {}
             extra_prod_modes: dict[str, dict[str, str]] = {}
@@ -1694,7 +1806,7 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
             prod_attr_primary = sorted(
                 rel
                 for rel, b in prod_only_files.items()
-                if not is_test_file(rel)
+                if (not is_test_file(rel) or rel in testing_api)
                 and rel not in prot_paths_set
                 and rel not in whole_ov_paths
                 and (
@@ -2373,7 +2485,21 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
             if obs.duplicate_or_contradictory_ids:
                 return "contradictory_instance_ids"
 
-            def _check_outcome_map_aliases(inst_map: dict[str, Any]) -> str | None:
+            # A top-level Rust test has no namespace. Its literal name must
+            # survive end to end, without any synthetic short aliases.
+            native = (
+                len(grp.test_commands) == 1
+                and resolve_test_parser(grp.test_commands[0], grp.parser_version)
+                in NATIVE_COMMANDS
+            )
+
+            def _check_outcome_map_aliases(inst_map: dict[Any, Any]) -> str | None:
+                if native:
+                    if not inst_map or any(
+                        not isinstance(k, str) or not k for k in inst_map
+                    ):
+                        return "invalid_native_instance_id"
+                    return None
                 all_full_by_short: dict[str, list[tuple[str, str]]] = {}
                 non_collect_full_by_short: dict[str, list[tuple[str, str]]] = {}
                 bare_entries: list[tuple[str, str]] = []
@@ -2502,7 +2628,7 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                 for sk_raw, sv_raw in so_inst.items():
                     sk = str(sk_raw)
                     sv = str(sv_raw)
-                    if "::" in sk:
+                    if native or "::" in sk:
                         if sk in seen_step_full_ids and seen_step_full_ids[sk] != sv:
                             return f"contradictory_cross_step_outcome:{sk}"
                         seen_step_full_ids[sk] = sv
@@ -2510,7 +2636,7 @@ class TrinitySWEArkBackend(SWEProtocolBackend):
                             return f"contradictory_step_vs_summary_outcome:{sk}"
             for fk, fv in obs.instance_results.items():
                 if (
-                    "::" in fk
+                    (native or "::" in fk)
                     and not fk.startswith("<collect>::")
                     and seen_step_full_ids.get(fk) != fv
                 ):
